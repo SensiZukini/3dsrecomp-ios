@@ -714,6 +714,11 @@ void wait_cb(id<MTLCommandBuffer> cb, const char *why, u32 addr) {
 }
 
 
+// before r's bytes are written back: the memory past what its GPU copy holds stays as it is
+void keep_rest(const GRT &r, id<MTLBuffer> bytes) {
+    if (r.kept) memcpy((u8 *)bytes.contents + r.kept, pptr(r.addr) + r.kept, rt_bytes(r) - r.kept);
+}
+
 // write a colour target's GPU contents back to guest memory (box-filtered to 1x)
 void write_back_color(GRT &r) {
     if (!guest_kept(r, "metal")) return;
@@ -725,6 +730,7 @@ void write_back_color(GRT &r) {
     [ce endEncoding];
     commit_list_cb();
     wait_cb(cb, "colour write-back", r.addr);  // also waits for all earlier work on the queue
+    keep_rest(r, stage_color);
     r.hash = copy_hash(pptr(r.addr), (const u8 *)stage_color.contents, rt_bytes(r));
     r.checked = g_frame.load(std::memory_order_relaxed);
     r.synced = true;
@@ -1566,6 +1572,7 @@ void finalize(PendingXfer &op) {
     GRT &r = *op.rt;
     const u32 nb = rt_bytes(r);
     if (op.rt_writeback && guest_kept(r, "metal")) {
+        keep_rest(r, op.gbytes);
         r.hash = copy_hash(pptr(r.addr), (const u8 *)op.gbytes.contents, nb);
         r.checked = g_frame.load(std::memory_order_relaxed);
     }
@@ -1671,6 +1678,7 @@ GRT *grow(GRT &old, u32 h, id<MTLCommandBuffer> cb) {
       destinationOrigin:MTLOriginMake(0, 0, 0)];
     [be endEncoding];
     n.gpu_newer = old.gpu_newer;
+    n.kept = old.kept;
     n.ms_valid = false;
     n.version++;
     old.synced = false;
@@ -1707,6 +1715,7 @@ bool claim(GRT *src, GRT *dst, u32 paddr, u32 size) {
 GRT *dest_surface(u32 addr, u32 w, u32 h, u32 fmt, GRT *src, u32 bytes) {
     if (overlaps(addr, bytes, src->addr, rt_bytes(*src))) return nullptr;
     GRT *d = find_color(rts, addr, w, fmt);
+    if (d && !holds(*d, addr + bytes)) return nullptr;
     if (d && overlaps(d->addr, rt_bytes(*d), src->addr, rt_bytes(*src))) return nullptr;
     if (claim(src, d, addr, bytes)) return nullptr;  // (rare: other GPU copies of it were newer; the CPU does it)
     id<MTLCommandBuffer> cb = list_cb();  // (after claim's write-backs, which commit it)
@@ -1991,10 +2000,22 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
             const bool ov_d = dep && o->addr < dep->addr + rt_bytes(*dep) && dep->addr < o->addr + rt_bytes(*o);
             if (!ov_c && !ov_d) continue;
             if (o->gpu_newer) {
+                // col can be a taller copy than the view drawn (a 512-row texture of a 400-row screen), with o in the
+                // rows below it: that write-back is ours, not the game rewriting col (sync_rt would drop its picture)
+                const bool below = !o->depth && col.synced && o->addr >= col.addr + rt.w * rt.h * rt_bpp(col) &&
+                                   hash_mem(pptr(col.addr), rt_bytes(col)) == col.hash;
                 if (o->depth) write_back_depth(*o);
                 else write_back_color(*o);
+                if (below) {
+                    col.hash = hash_mem(pptr(col.addr), rt_bytes(col));
+                    col.kept = std::min(col.kept ? col.kept : UINT32_MAX, o->addr - col.addr);
+                }
             }
             o->synced = false;
+        }
+        if (!holds(col, col.addr + rt.w * rt.h * rt_bpp(col))) {  // drawn past what it holds: loaded again, whole
+            if (col.gpu_newer) write_back_color(col);
+            col.synced = false;
         }
         // textures sampled from GPU copies (TexUnitState::surf): a copy gone meanwhile (scale change) is written back
         // and decoded instead
@@ -2543,7 +2564,7 @@ bool metal_texture_copy(u32 in_paddr, u32 out_paddr, u32 size, u32 in_width, u32
     const u32 line = in_gap ? in_width : row;
     if (line % (64 * bpp) || size % line) return false;
     const u32 cols = line / (8 * bpp), rows = size / line * 8, sy0 = (in_paddr - src->addr) / row * 8;
-    if (sy0 + rows > src->h) return false;
+    if (sy0 + rows > src->h || !holds(*src, in_paddr + rows / 8 * row)) return false;
     // into the first columns of an image as wide as the output's rows with their gaps (contiguous: packed)
     if (out_gap && (out_width != line || (out_width + out_gap) % (64 * bpp))) return false;
     const u32 wd = out_gap ? (out_width + out_gap) / (8 * bpp) : cols;
@@ -2581,7 +2602,7 @@ bool metal_gpu_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, 
         sy0 = (in_paddr - r->addr) / rw * 8;
         break;
     }
-    if (!src || src->clear_next) return false;
+    if (!src || src->clear_next || !holds(*src, in_paddr + in_h / 8 * rw)) return false;
     if (sy0 + in_h > src->h) {  // (an image read taller than what was copied there)
         if (sy0) return false;
         @autoreleasepool {

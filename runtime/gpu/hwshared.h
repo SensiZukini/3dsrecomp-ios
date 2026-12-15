@@ -55,6 +55,7 @@ struct TargetState {
     u64 serial = 0;          // unique among all targets ever made
     u64 version = 0;         // changes whenever the GPU copy does
     bool gpu_newer = false;  // changes not yet written to guest memory
+    u32 kept = 0;            // bytes at its start the GPU copy holds (0: all); another target was written over the rest
     u32 skipped = 0;         // draws left out since its last display transfer (pipelines still compiling)
     bool clear_next = false; // set_clear_after_top_transfer: cleared to transparent before it is drawn into again,
     bool own = false;        // ... and its GPU copy kept (guest memory ignored) until its own next display transfer
@@ -67,6 +68,8 @@ inline u32 rt_bpp(const TargetState &r) {
     return r.depth ? (r.fmt == 0 ? 2 : r.fmt == 2 ? 3 : 4) : pixel_bytes(cbuf_to_pixfmt(r.fmt));
 }
 inline u32 rt_bytes(const TargetState &r) { return r.w * r.h * rt_bpp(r); }
+// r's GPU copy holds the bytes of its memory up to end (TargetState::kept)
+inline bool holds(const TargetState &r, u32 end) { return !r.kept || end <= r.addr + r.kept; }
 inline float depth_quantum(u32 fmt) { return fmt == 0 ? 1.0f / 65536.0f : 1.0f / 16777216.0f; }
 
 // What a target's GPU copy needs before it is drawn into, from sync_target: nothing, a clear to one value (guest
@@ -119,7 +122,7 @@ template <class T> T *transfer_source(TargetList<T> &rts, u32 in_paddr, u32 in_d
         if (r->depth || !r->synced || r->w != in_w || in_paddr < r->addr) continue;
         const u32 line = r->w * pixel_bytes(cbuf_to_pixfmt(r->fmt));
         const u32 off = in_paddr - r->addr;
-        if (off % (line * 8) || off / line + out_h0 > r->h) continue;
+        if (off % (line * 8) || off / line + out_h0 > r->h || !holds(*r, in_paddr + out_h0 * line)) continue;
         src = r.get();
         row0 = off / line;
     }
