@@ -1631,8 +1631,11 @@ void raster_end_list() {
 }
 
 // a hardware batch is drawn; the texture cache is told what it wrote
+static bool in_hw_flush = false;
 static void flush_batch(const RTConfig &rt, const MBatch &mb, bool uses_depth) {
+    in_hw_flush = true;
     hw_flush(rt, mb);
+    in_hw_flush = false;
     if (rt.color_addr) texcache_invalidate(rt.color_addr, color_bytes_of(rt));
     if (rt.depth_addr && uses_depth) texcache_invalidate(rt.depth_addr, depth_bytes_of(rt));
 }
@@ -1702,6 +1705,10 @@ static void flush_current() {
 }
 
 void raster_flush() {
+    // hw_flush decodes a sampled surface whose GPU copy is gone (texcache_get), which asks for a flush: the batch
+    // being drawn is not emptied yet and would be drawn again, without end.
+    // shortcut: open batches sampling that entry get its new contents, draw them first if a game shows it
+    if (in_hw_flush) return;
     vtx_finish_jobs();
     for (Parked &p : parked) flush_batch(p.rt, p.mb, p.uses_depth);
     parked.clear();
