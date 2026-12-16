@@ -56,4 +56,13 @@ uint64_t fault_pc(void *ucontext);
 // the host has it (RECOMP_WATCH's exact write log)
 bool can_single_step();
 void set_single_step(void *ucontext, bool on);
+// Drains Objective-C autoreleased objects created within its scope (used once per frame on host threads
+// running their own loops outside NSApplicationMain; no-op on non-Apple platforms).
+struct AutoreleaseScope {
+    void *token = nullptr;
+    AutoreleaseScope();
+    ~AutoreleaseScope();
+    AutoreleaseScope(const AutoreleaseScope &) = delete;
+    AutoreleaseScope &operator=(const AutoreleaseScope &) = delete;
+};
 }  // namespace platform

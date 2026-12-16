@@ -447,7 +447,7 @@ static void update_auto_scale() {
     static int pending, stable, load_cap = kMaxAutoScale, hot, cool;
     static u64 frames_before;
     if (scale_mode != 0) return;
-    if (frame_count % 60 == 0 && !paused) {
+    if (frame_count % 60 == 0 && !paused && !window_hidden) {
         const float b = gpu::busy();
         const int s = gpu::scale();
         // the game is dropping frames: neither its full rate nor a steady half rate (many games run at 30 fps)
@@ -1116,7 +1116,8 @@ static void present() {
     // faster than the 3DS: draw at most every 12 ms (a display shows no more), except the frames being captured
     static auto last_drawn = steady_clock::now();
     const auto t = steady_clock::now();
-    if (g_settings.speed > 100 && t - last_drawn < milliseconds(12) && !shot_due(frame_count + 1)) {
+    if (((window_hidden && !window2) || (g_settings.speed > 100 && t - last_drawn < milliseconds(12))) &&
+        !shot_due(frame_count + 1)) {
         frame_count++;
         g_frame = frame_count;
         return;
@@ -1576,7 +1577,10 @@ static void gpu_thread() {
             gpu_cv.wait_for(lk, kGxIdlePoll, [] { return gpu_wake; });
             gpu_wake = false;
         }
-        kernel::gsp_process_gx();
+        {
+            platform::AutoreleaseScope gx_pool;
+            kernel::gsp_process_gx();
+        }
     }
 }
 
@@ -1678,7 +1682,8 @@ void frontend_run() {
                 continue;
             }
         }
-        // host events once per frame (pumping the macOS event loop is not free)
+        // host events once per frame (pumping the macOS event loop is not free); drain ObjC autoreleases per frame
+        platform::AutoreleaseScope frame_pool;
         {
             std::lock_guard<std::mutex> lk(live_text_m);
             if (!live_text.empty()) type_text(live_text);  // (RECOMP_LIVE's TEXT: the game's own keyboard)

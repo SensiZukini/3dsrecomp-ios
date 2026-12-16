@@ -86,4 +86,12 @@ uint64_t fault_pc(void *ucontext) { return ((ucontext_t *)ucontext)->uc_mcontext
 bool can_single_step() { return false; }
 void set_single_step(void *, bool) {}
 
+extern "C" void *objc_autoreleasePoolPush(void);
+extern "C" void objc_autoreleasePoolPop(void *);
+
+AutoreleaseScope::AutoreleaseScope() : token(objc_autoreleasePoolPush()) {}
+AutoreleaseScope::~AutoreleaseScope() {
+    if (token) objc_autoreleasePoolPop(token);
+}
+
 }  // namespace platform

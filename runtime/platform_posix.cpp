@@ -190,6 +190,9 @@ uint64_t fault_pc(void *ucontext) {
 #endif
 }
 
+AutoreleaseScope::AutoreleaseScope() = default;
+AutoreleaseScope::~AutoreleaseScope() = default;
+
 }  // namespace platform
 
 // (iOS only: runtime/uiview.mm)
