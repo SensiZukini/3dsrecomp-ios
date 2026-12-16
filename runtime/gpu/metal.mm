@@ -10,6 +10,9 @@
 #import <Metal/Metal.h>
 #include <mach-o/dyld.h>
 
+#ifdef RECOMP_AAHD
+#include <png.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -714,6 +717,11 @@ void wait_cb(id<MTLCommandBuffer> cb, const char *why, u32 addr) {
 }
 
 
+// before r's bytes are written back: the memory past what its GPU copy holds stays as it is
+void keep_rest(const GRT &r, id<MTLBuffer> bytes) {
+    if (r.kept) memcpy((u8 *)bytes.contents + r.kept, pptr(r.addr) + r.kept, rt_bytes(r) - r.kept);
+}
+
 // write a colour target's GPU contents back to guest memory (box-filtered to 1x)
 void write_back_color(GRT &r) {
     if (!guest_kept(r, "metal")) return;
@@ -725,6 +733,7 @@ void write_back_color(GRT &r) {
     [ce endEncoding];
     commit_list_cb();
     wait_cb(cb, "colour write-back", r.addr);  // also waits for all earlier work on the queue
+    keep_rest(r, stage_color);
     r.hash = copy_hash(pptr(r.addr), (const u8 *)stage_color.contents, rt_bytes(r));
     r.checked = g_frame.load(std::memory_order_relaxed);
     r.synced = true;
@@ -798,7 +807,7 @@ std::atomic<int> want_filter{0};  // set_texture_filter (any thread), applied by
 int tf_mode = 0;
 u64 flush_no = 0;
 size_t tf_bytes = 0;                      // upscaled textures' memory
-constexpr size_t kTfBudget = 512u << 20;  // beyond: least recently used ones evicted, else no more upscaling
+size_t kTfBudget = 512u << 20;  // beyond: least recently used ones evicted, else no more upscaling
 id<MTLCommandBuffer> tf_cb;               // this flush's upscaling work, committed before its draws
 u32 st_uploads = 0, st_upscaled = 0, st_partial = 0, st_tiles = 0;  // RECOMP_STATS
 double st_upload_ms = 0, st_upscale_ms = 0, st_upscale_gpu = 0;      // st_upscale_gpu: under busy_mtx
@@ -887,6 +896,9 @@ u32 changed_tiles(std::vector<u32> &prev, const std::vector<u32> &cur, u32 w, u3
 }
 
 // up: the unit sampling it, if it may be upscaled (2D / projected textures); *ul: log2 of the upscale factor
+#ifdef RECOMP_AAHD
+#include "hd_texture.inc"
+#endif
 id<MTLTexture> get_texture(const TexEntry *e, const TexUnitState *up = nullptr, u32 *ul = nullptr) {
     if (ul) *ul = 0;
     if (!e || e->lv.empty() || e->lv[0].data.empty()) return nil;
@@ -965,6 +977,17 @@ id<MTLTexture> get_texture(const TexEntry *e, const TexUnitState *up = nullptr, 
     m.src = m.mid = nil;
     m.prev.clear();
     m.prev.shrink_to_fit();
+#ifdef RECOMP_AAHD
+    if (ul) {
+        u32 hd_ul = 0;
+        if (id<MTLTexture> hd = hd_texture(*e, &hd_ul)) {
+            m.ul = hd_ul;
+            *ul = hd_ul;
+            m.tex = hd;
+            return hd;
+        }
+    }
+#endif
     if (f && (m.win_changes > 6 || gpu_outs.made(rts, e->addr, e->size))) f = 0;
     // rewritten before: keep what partial updates need
     const bool keep = f && m.changes > 0 && nl == 1;
@@ -1094,7 +1117,7 @@ id<MTLSamplerState> get_sampler(const TexUnitState &tu, u32 levels, u32 ul = 0) 
     d.sAddressMode = addr_mode(tu.wrap_s);
     d.tAddressMode = addr_mode(tu.wrap_t);
     // anisotropic filtering where the game asked for linear minification of a mipmapped texture
-    if (aniso > 1 && tu.min_linear && glevels > 1) d.maxAnisotropy = aniso;
+    if (aniso > 1 && tu.min_linear && d.mipFilter != MTLSamplerMipFilterNotMipmapped) d.maxAnisotropy = aniso;
     id<MTLSamplerState> s = [dev newSamplerStateWithDescriptor:d];
     sampler_cache[key] = s;
     return s;
@@ -1543,20 +1566,31 @@ std::deque<std::unique_ptr<PendingXfer>> pending;
 std::vector<id<MTLBuffer>> xbuf_free;  // GX thread only: gbytes / obytes buffers
 std::vector<id<MTLBuffer>> disp_free;  // under disp_mtx
 std::vector<id<MTLBuffer>> disp_reading;  // under disp_mtx: images the UI reads outside the lock (not reused meanwhile)
-// (disp_mtx held) a display image buffer no longer needed may go back to disp_free
-bool recyclable(id<MTLBuffer> b) {
+// (disp_mtx held) returns a display buffer to disp_free if not being read by the UI, keeping up to 8 and
+// replacing the smallest entry when full so larger screens' buffers are not crowded out
+void recycle_disp(id<MTLBuffer> b) {
+    if (!b) return;
     for (id<MTLBuffer> r : disp_reading)
-        if (r == b) return false;
-    return disp_free.size() < 6;
+        if (r == b) return;
+    if (disp_free.size() < 8) {
+        disp_free.push_back(b);
+        return;
+    }
+    size_t small = 0;
+    for (size_t i = 1; i < disp_free.size(); i++)
+        if (disp_free[i].length < disp_free[small].length) small = i;
+    if (disp_free[small].length < b.length) disp_free[small] = b;
 }
 
 id<MTLBuffer> take_buffer(std::vector<id<MTLBuffer>> &fl, size_t n) {
+    size_t best = SIZE_MAX;
     for (size_t i = 0; i < fl.size(); i++)
-        if (fl[i].length >= n) {
-            id<MTLBuffer> b = fl[i];
-            fl.erase(fl.begin() + i);
-            return b;
-        }
+        if (fl[i].length >= n && (best == SIZE_MAX || fl[i].length < fl[best].length)) best = i;
+    if (best != SIZE_MAX) {
+        id<MTLBuffer> b = fl[best];
+        fl.erase(fl.begin() + best);
+        return b;
+    }
     return make_buffer(n);
 }
 
@@ -1566,6 +1600,7 @@ void finalize(PendingXfer &op) {
     GRT &r = *op.rt;
     const u32 nb = rt_bytes(r);
     if (op.rt_writeback && guest_kept(r, "metal")) {
+        keep_rest(r, op.gbytes);
         r.hash = copy_hash(pptr(r.addr), (const u8 *)op.gbytes.contents, nb);
         r.checked = g_frame.load(std::memory_order_relaxed);
     }
@@ -1581,8 +1616,8 @@ void finalize(PendingXfer &op) {
         DisplayImage &d = it->second;
         d.out_hash = hash_mem(pptr(d.out_addr), d.out_size);
         d.cb = nil;  // the image stays in op.disp
-    } else if (recyclable(op.disp)) {
-        disp_free.push_back(op.disp);  // replaced meanwhile
+    } else {
+        recycle_disp(op.disp);  // replaced meanwhile
     }
 }
 
@@ -1671,6 +1706,7 @@ GRT *grow(GRT &old, u32 h, id<MTLCommandBuffer> cb) {
       destinationOrigin:MTLOriginMake(0, 0, 0)];
     [be endEncoding];
     n.gpu_newer = old.gpu_newer;
+    n.kept = old.kept;
     n.ms_valid = false;
     n.version++;
     old.synced = false;
@@ -1707,6 +1743,7 @@ bool claim(GRT *src, GRT *dst, u32 paddr, u32 size) {
 GRT *dest_surface(u32 addr, u32 w, u32 h, u32 fmt, GRT *src, u32 bytes) {
     if (overlaps(addr, bytes, src->addr, rt_bytes(*src))) return nullptr;
     GRT *d = find_color(rts, addr, w, fmt);
+    if (d && !holds(*d, addr + bytes)) return nullptr;
     if (d && overlaps(d->addr, rt_bytes(*d), src->addr, rt_bytes(*src))) return nullptr;
     if (claim(src, d, addr, bytes)) return nullptr;  // (rare: other GPU copies of it were newer; the CPU does it)
     id<MTLCommandBuffer> cb = list_cb();  // (after claim's write-backs, which commit it)
@@ -1781,6 +1818,9 @@ bool metal_init() {
             LOG("gpu metal: no Metal device, using the software renderer\n");
             return false;
         }
+#ifdef RECOMP_AAHD
+        kTfBudget = 512u << 20;
+#endif
         queue = [dev newCommandQueue];
         NSError *err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kKernelsMSL] options:nil error:&err];
@@ -1965,6 +2005,9 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
         gpu_outs.outs.clear();
     }
     flush_no++;
+#ifdef RECOMP_AAHD
+    hd_sweep_idle();
+#endif
     @autoreleasepool {
         // a view shorter than an image the game drew taller before (the bottom screen's pass in the first rows of the
         // top screen's target) draws into that taller copy, if its depth buffer has one as tall too (the attachments
@@ -1991,10 +2034,22 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
             const bool ov_d = dep && o->addr < dep->addr + rt_bytes(*dep) && dep->addr < o->addr + rt_bytes(*o);
             if (!ov_c && !ov_d) continue;
             if (o->gpu_newer) {
+                // col can be a taller copy than the view drawn (a 512-row texture of a 400-row screen), with o in the
+                // rows below it: that write-back is ours, not the game rewriting col (sync_rt would drop its picture)
+                const bool below = !o->depth && col.synced && o->addr >= col.addr + rt.w * rt.h * rt_bpp(col) &&
+                                   hash_mem(pptr(col.addr), rt_bytes(col)) == col.hash;
                 if (o->depth) write_back_depth(*o);
                 else write_back_color(*o);
+                if (below) {
+                    col.hash = hash_mem(pptr(col.addr), rt_bytes(col));
+                    col.kept = std::min(col.kept ? col.kept : UINT32_MAX, o->addr - col.addr);
+                }
             }
             o->synced = false;
+        }
+        if (!holds(col, col.addr + rt.w * rt.h * rt_bpp(col))) {  // drawn past what it holds: loaded again, whole
+            if (col.gpu_newer) write_back_color(col);
+            col.synced = false;
         }
         // textures sampled from GPU copies (TexUnitState::surf): a copy gone meanwhile (scale change) is written back
         // and decoded instead
@@ -2348,10 +2403,14 @@ void metal_poll() {
             last = t;
         }
     }
-    while (!pending.empty()) {
-        const MTLCommandBufferStatus st = pending.front()->cb.status;
-        if (st != MTLCommandBufferStatusCompleted && st != MTLCommandBufferStatusError) break;
-        drain(0);
+    if (!pending.empty()) {
+        @autoreleasepool {
+            while (!pending.empty()) {
+                const MTLCommandBufferStatus st = pending.front()->cb.status;
+                if (st != MTLCommandBufferStatusCompleted && st != MTLCommandBufferStatusError) break;
+                drain(0);
+            }
+        }
     }
 }
 
@@ -2426,7 +2485,7 @@ namespace {
 void drop_displays(u32 paddr, u32 size, bool definite) {
     std::lock_guard<std::mutex> lk(disp_mtx);
     displays.written(paddr, size, definite, "metal", [](const DisplayImage &d) { return !d.cb; }, [](DisplayImage &d) {
-        if (!d.cb && recyclable(d.buf)) disp_free.push_back(d.buf);
+        if (!d.cb) recycle_disp(d.buf);
     });
 }
 }  // namespace
@@ -2448,7 +2507,7 @@ void encode_rot(id<MTLComputeCommandEncoder> ce, GRT &src, id<MTLBuffer> dst, u3
 // buffers of finished images go back to disp_free (those of unfinished ones when they finish)
 DisplayImage &new_display(u32 out_paddr, u32 out_size, u32 out_dims, u32 flags, u32 w, u32 h) {
     return displays.add(out_paddr, out_size, out_dims, flags, w, h, S, [](DisplayImage &d) {
-        if (!d.cb && recyclable(d.buf)) disp_free.push_back(d.buf);
+        if (!d.cb) recycle_disp(d.buf);
     });
 }
 }  // namespace
@@ -2543,7 +2602,7 @@ bool metal_texture_copy(u32 in_paddr, u32 out_paddr, u32 size, u32 in_width, u32
     const u32 line = in_gap ? in_width : row;
     if (line % (64 * bpp) || size % line) return false;
     const u32 cols = line / (8 * bpp), rows = size / line * 8, sy0 = (in_paddr - src->addr) / row * 8;
-    if (sy0 + rows > src->h) return false;
+    if (sy0 + rows > src->h || !holds(*src, in_paddr + rows / 8 * row)) return false;
     // into the first columns of an image as wide as the output's rows with their gaps (contiguous: packed)
     if (out_gap && (out_width != line || (out_width + out_gap) % (64 * bpp))) return false;
     const u32 wd = out_gap ? (out_width + out_gap) / (8 * bpp) : cols;
@@ -2581,7 +2640,7 @@ bool metal_gpu_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, 
         sy0 = (in_paddr - r->addr) / rw * 8;
         break;
     }
-    if (!src || src->clear_next) return false;
+    if (!src || src->clear_next || !holds(*src, in_paddr + in_h / 8 * rw)) return false;
     if (sy0 + in_h > src->h) {  // (an image read taller than what was copied there)
         if (sy0) return false;
         @autoreleasepool {
@@ -2758,60 +2817,64 @@ bool metal_get_display_image_for(u32 fb_paddr, u32 stride, u32 lines, const u32 
 }
 
 u64 metal_use_display_image(u32 fb_paddr, u32 stride, u32 lines, u64 have, const std::function<void(const ScreenImage &)> &fn) {
-    if (!wait_for_view(fb_paddr, stride, lines)) return 0;
-    // fn (an upload to the UI's texture: slow for a large image) runs without disp_mtx held, the buffer kept from
-    // being reused meanwhile
-    DisplayView<DisplayImage> v;
-    id<MTLBuffer> buf;
-    u32 dw;
-    {
-        std::unique_lock<std::mutex> lk(disp_mtx);
-        if (!displays.view(fb_paddr, stride, lines, v)) return 0;
-        if (v.key == have) return have;
-        // a frame drawn while new pipelines were compiling lacks those draws (often most of the scene: a flash of
-        // the clear colour); keep showing the last image instead, for a few frames at most
-        static int held[2];
-        int &h = held[lines == 400 ? 0 : 1];
-        if (v.d->incomplete && have && h < 6) {
-            h++;
-            return have;
+    @autoreleasepool {
+        if (!wait_for_view(fb_paddr, stride, lines)) return 0;
+        // fn (an upload to the UI's texture: slow for a large image) runs without disp_mtx held, the buffer kept from
+        // being reused meanwhile
+        DisplayView<DisplayImage> v;
+        id<MTLBuffer> buf;
+        u32 dw;
+        {
+            std::unique_lock<std::mutex> lk(disp_mtx);
+            if (!displays.view(fb_paddr, stride, lines, v)) return 0;
+            if (v.key == have) return have;
+            // a frame drawn while new pipelines were compiling lacks those draws (often most of the scene: a flash of
+            // the clear colour); keep showing the last image instead, for a few frames at most
+            static int held[2];
+            int &h = held[lines == 400 ? 0 : 1];
+            if (v.d->incomplete && have && h < 6) {
+                h++;
+                return have;
+            }
+            h = 0;
+            if (v.d->cb) [v.d->cb waitUntilCompleted];  // (an image made since wait_for_view: rare)
+            buf = v.d->buf;
+            dw = v.d->w;
+            disp_reading.push_back(buf);
         }
-        h = 0;
-        if (v.d->cb) [v.d->cb waitUntilCompleted];  // (an image made since wait_for_view: rare)
-        buf = v.d->buf;
-        dw = v.d->w;
-        disp_reading.push_back(buf);
+        view_pixels(buf, dw, v, fn);
+        std::lock_guard<std::mutex> lk(disp_mtx);
+        for (size_t i = 0; i < disp_reading.size(); i++)
+            if (disp_reading[i] == buf) {
+                disp_reading.erase(disp_reading.begin() + i);
+                break;
+            }
+        return v.key;
     }
-    view_pixels(buf, dw, v, fn);
-    std::lock_guard<std::mutex> lk(disp_mtx);
-    for (size_t i = 0; i < disp_reading.size(); i++)
-        if (disp_reading[i] == buf) {
-            disp_reading.erase(disp_reading.begin() + i);
-            break;
-        }
-    return v.key;
 }
 
 u64 metal_present_image_create(int w, int h) {
     if (!active || w <= 0 || h <= 0) return 0;
-    NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey : @{}, (id)kCVPixelBufferMetalCompatibilityKey : @YES};
-    CVPixelBufferRef pb = nullptr;
-    // (the surface's bytes are the display images' RGBA: SDL's texture of it and ours both say so)
-    if (CVPixelBufferCreate(kCFAllocatorDefault, (size_t)w, (size_t)h, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attrs,
-                            &pb) != kCVReturnSuccess)
-        return 0;
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                  width:(NSUInteger)w
-                                                                                 height:(NSUInteger)h
-                                                                              mipmapped:NO];
-    id<MTLTexture> tex = [dev newTextureWithDescriptor:td iosurface:CVPixelBufferGetIOSurface(pb) plane:0];
-    if (!tex) {
-        CVPixelBufferRelease(pb);
-        return 0;
+    @autoreleasepool {
+        NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey : @{}, (id)kCVPixelBufferMetalCompatibilityKey : @YES};
+        CVPixelBufferRef pb = nullptr;
+        // (the surface's bytes are the display images' RGBA: SDL's texture of it and ours both say so)
+        if (CVPixelBufferCreate(kCFAllocatorDefault, (size_t)w, (size_t)h, kCVPixelFormatType_32BGRA,
+                                (__bridge CFDictionaryRef)attrs, &pb) != kCVReturnSuccess)
+            return 0;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:(NSUInteger)w
+                                                                                     height:(NSUInteger)h
+                                                                                  mipmapped:NO];
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:td iosurface:CVPixelBufferGetIOSurface(pb) plane:0];
+        if (!tex) {
+            CVPixelBufferRelease(pb);
+            return 0;
+        }
+        std::lock_guard<std::mutex> lk(present_mtx);
+        present_images[(u64)pb] = {pb, tex};
+        return (u64)pb;
     }
-    std::lock_guard<std::mutex> lk(present_mtx);
-    present_images[(u64)pb] = {pb, tex};
-    return (u64)pb;
 }
 void metal_present_images_done() {
     if (!present_cb) return;

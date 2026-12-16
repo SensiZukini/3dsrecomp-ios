@@ -100,6 +100,7 @@ LoadAction sync_target(TargetState &r) {
     }
     r.synced = true;
     r.hash = hv;
+    r.kept = 0;
     r.gpu_newer = false;
     // a target filled with one value: bytes repeat every pixel
     const u32 bpp = rt_bpp(r);

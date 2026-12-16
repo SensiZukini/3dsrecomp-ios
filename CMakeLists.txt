@@ -219,3 +219,25 @@ if(GAMES)
 else()
   game_shaders(${GAME} shaders.metallib)
 endif()
+
+option(AAHD "Enable Citra PNG replacements on Metal" OFF)
+if(APPLE AND AAHD)
+  find_program(HD_RUSTC rustc REQUIRED)
+  file(GLOB HD_CITY_SRC "${CMAKE_SOURCE_DIR}/../.cargo/registry/src/*/cityhasher-0.1.0/src/lib.rs")
+  if(NOT HD_CITY_SRC)
+    message(FATAL_ERROR "AAHD needs cityhasher 0.1.0 in the project Cargo cache")
+  endif()
+  set(HD_RLIB "${CMAKE_BINARY_DIR}/libcityhasher.rlib")
+  add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/libhdhash.a"
+    COMMAND ${HD_RUSTC} --edition=2021 -O --crate-type rlib --crate-name cityhasher ${HD_CITY_SRC} -o ${HD_RLIB}
+    COMMAND ${HD_RUSTC} --edition=2021 -O --crate-type staticlib --extern cityhasher=${HD_RLIB}
+      ${CMAKE_SOURCE_DIR}/runtime/gpu/hd_hash.rs -o ${CMAKE_BINARY_DIR}/libhdhash.a
+    DEPENDS runtime/gpu/hd_hash.rs ${HD_CITY_SRC} VERBATIM)
+  add_custom_target(hdhash DEPENDS "${CMAKE_BINARY_DIR}/libhdhash.a")
+  add_dependencies(${APP} hdhash)
+  find_path(HD_PNG_INCLUDE png.h REQUIRED)
+  find_file(HD_PNG_LIBRARY libpng16.a PATH_SUFFIXES lib REQUIRED)
+  target_compile_definitions(${APP} PRIVATE RECOMP_AAHD)
+  target_include_directories(${APP} PRIVATE ${HD_PNG_INCLUDE})
+  target_link_libraries(${APP} PRIVATE ${CMAKE_BINARY_DIR}/libhdhash.a ${HD_PNG_LIBRARY} z)
+endif()

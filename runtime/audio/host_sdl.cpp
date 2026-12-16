@@ -18,8 +18,8 @@
 namespace audio::hle {
 
 namespace {
-constexpr int kTargetQueued = kSampleRate * 40 / 1000;  // samples kept in the stream
-constexpr int kMaxQueued = kSampleRate * 150 / 1000;    // beyond this frames are dropped
+constexpr int kTargetQueued = kSampleRate * 75 / 1000;  // samples kept in the stream (resilient across app switches)
+constexpr int kMaxQueued = kSampleRate * 250 / 1000;    // beyond this frames are dropped
 constexpr float kMaxRatioDelta = 0.01f;
 
 struct Host {
